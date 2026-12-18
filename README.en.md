@@ -1,4 +1,4 @@
-# CapSwitch 2.0
+# CapSwitch 2.0.1
 
 [Русский](README.md) · **English**
 
@@ -31,35 +31,54 @@ The repository contains the [C++ source](src/CapSwitch2.cpp). To build on Window
 
 The output is `build\CapSwitch2-x86.exe`. Running the utility does not require Zig.
 
-## Run at sign-in
+## Run and upgrade
 
-1. Stop any previous version of CapSwitch and remove it from Startup. Keep a backup.
-2. Copy `CapSwitch2-x86.exe` to a permanent folder and double-click it.
-3. To start it when you sign in, press `Win + R`, enter `shell:startup` and place a shortcut to the EXE in that folder.
+1. Run the previous version with `/stop` and wait for both processes to exit. Back up the EXE.
+2. Replace the file in its permanent folder and double-click it. If the path or file name changed, update the shortcut in `shell:startup`.
+3. Use one shortcut for automatic startup. Run `/install` to create it for the current user. Skip this step if a shortcut already exists.
 
-Task Manager shows two processes. One handles keyboard events. The other restarts the worker if it exits unexpectedly. A worker that hangs without exiting will not restart automatically.
+One process handles the keyboard and the other supervises it. The worker sends a heartbeat every 2 seconds. If it exits or misses 12 seconds of heartbeats, the supervisor restarts it with a delay of 1 to 30 seconds. If the supervisor exits, Windows closes the worker too. In that case, start the EXE again.
 
-## Check and stop
+Windows can remove a keyboard hook silently. CapSwitch renews it about once a minute, on a status check and on session change or resume notifications. It does not simulate typing for health checks. If a Caps Lock release is missed, a gap of more than 2 seconds between key-down events counts as a new press.
 
-Open PowerShell in the folder containing the EXE. Each command prints its exit code.
+## Commands
+
+In PowerShell, open the folder containing the EXE. Replace `/status` with another command as needed.
 
 ```powershell
-(Start-Process .\CapSwitch2-x86.exe -ArgumentList /test -Wait -PassThru).ExitCode
-(Start-Process .\CapSwitch2-x86.exe -ArgumentList /status -Wait -PassThru).ExitCode
-(Start-Process .\CapSwitch2-x86.exe -ArgumentList /stop -Wait -PassThru).ExitCode
+$p = Start-Process .\CapSwitch2-x86.exe -ArgumentList /status -PassThru
+$p.WaitForExit()
+$p.ExitCode
 ```
 
-| Command | Result |
+| Command | Action |
 | --- | --- |
-| `/test` | 0 means the self-test passed. 11–12 indicate a key handling error. 13–14 indicate a layout test failure in the test window. |
-| `/status` | 0 means the ready signal is set. 1 means it is missing or inaccessible. |
-| `/stop` | Requests shutdown of both processes. Check that they have exited before deleting the executable. |
+| `/status` | Request a hook refresh and wait up to 2.5 seconds for a response. This does not test physical keys. |
+| `/stop` | Request shutdown and wait up to 6 seconds for both processes to exit. |
+| `/restart` | Restart the utility or start it if stopped. |
+| `/install`, `/uninstall` | Add or remove a Startup shortcut for this EXE. Neither command removes program files. |
+| `/test` | Test key handling and layout switching in a test window. |
+| `/help`, `/?` | Show help. |
 
-To uninstall, run `/stop`, remove the Startup shortcut and delete the EXE.
+To remove CapSwitch, run `/stop` and `/uninstall`, then delete any manual shortcuts and the EXE. Avoid running two versions together.
+
+### Exit and diagnostic codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success or duplicate launch. |
+| 1, 2 | 1 — worker did not confirm readiness. 2 — no instance found to stop. |
+| 3, 4 | 3 — missing control signals. 4 — keyboard mutex busy or inaccessible. |
+| 5, 6 | 5 — hook error. 6 — window, message loop or wait error. |
+| 7, 8 | 7 — supervisor mutex error. 8 — event creation or reset failed. |
+| 9, 10 | 9 — control error or shutdown timeout. 10 — invalid arguments or executable path. |
+| 11, 12 | Caps Lock (11) or Shift (12) self-test failed. |
+| 13, 14 | Test window or request failed (13). Layout change or restoration failed (14). |
+| 15, 16, 17 | 15 — process launch or job setup failed. 16 — worker timeout. 17 — shortcut error, including a conflicting target. |
 
 ## Logging and privacy
 
-The local log at `%LOCALAPPDATA%\CapSwitch2\events.log` records startup, shutdown, retries and error codes with timestamps. The utility receives keyboard events but does not log keystrokes or typed text. It sends no data over the network.
+`%LOCALAPPDATA%\CapSwitch2\events.log` records operational events and error codes. Depending on the event, `code` can be a Windows system error. At 1 MiB the file rolls over to `events.log.1`, replacing the previous archive. A log inherited from 2.0.0 may be larger. CapSwitch does not record keystrokes or typed text and sends no data over the network.
 
 ## Compatibility and limitations
 
