@@ -1,0 +1,37 @@
+name: Windows build and tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify Zig 0.13.0
+        shell: python
+        run: |
+          import hashlib, os, pathlib, urllib.request, zipfile
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "zig-toolchain"
+          root.mkdir()
+          url = "https://files.pythonhosted.org/packages/e0/0c/66f4710aedf5544e15779ff9c6e770322986e15daf9299b1a4df0be19e09/ziglang-0.13.0-py3-none-win_amd64.whl"
+          package, _ = urllib.request.urlretrieve(url, root / "zig.zip")
+          digest = hashlib.sha256(pathlib.Path(package).read_bytes()).hexdigest()
+          if digest != "b64b2aa936ebbfeecfbb2611df331a5474edebe1246b98c2f56d6ae4d58b71fc":
+              raise RuntimeError("Zig checksum mismatch")
+          with zipfile.ZipFile(package) as archive:
+              archive.extractall(root)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path:
+              print(root / "ziglang", file=path)
+      - name: Build x86 and run isolated tests
+        shell: pwsh
+        run: ./test.ps1
