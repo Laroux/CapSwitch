@@ -1,17 +1,28 @@
-// CapSwitch 2.0.1 | Windows x86 | build.cmd with Zig 0.13.0
+// CapSwitch | Windows x86 | build.cmd with Zig 0.13.0
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include "version.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wtsapi32.h>
 #include <stdio.h>
 #include <wchar.h>
 
+// Objects are per-session. Test builds cannot control the production processes.
+#ifdef CAPS_TEST
+#define NAME(x) L"Local\\CapSwitchChecks." L##x
+static const DWORD heartbeatMs=200, timeoutMs=3400, refreshMs=1300;
+#else
 #define NAME(x) L"Local\\CapSwitch2." L##x
-static wchar_t exe[MAX_PATH];
 static const DWORD heartbeatMs=2000, timeoutMs=12000, refreshMs=60000;
+#endif
+static const DWORD pathCap=32768;
+static wchar_t exe[pathCap];
+static const char *role="Control";
+static DWORD sessionId;
 
 struct Handle {
     HANDLE h;
@@ -25,36 +36,59 @@ static bool locked(HANDLE h,DWORD ms){
     return w==WAIT_OBJECT_0 || w==WAIT_ABANDONED;
 }
 
-// Both processes append under a single lock. Never block keyboard callbacks on disk.
-static void logEvent(const char *event,DWORD code){
-    wchar_t file[MAX_PATH],backup[MAX_PATH];
-    DWORD n=GetEnvironmentVariable(L"LOCALAPPDATA",file,MAX_PATH);
-    if(!n || n>MAX_PATH-48) return;
-    wcscat(file,L"\\CapSwitch2");
-    if(!CreateDirectory(file,nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return;
-    wcscat(file,L"\\events.log");
-    wcscpy(backup,file);
-    wcscat(backup,L".1");
-    SYSTEMTIME t; GetLocalTime(&t);
-    char line[160];
-    int len=snprintf(line,sizeof line,"%04d-%02d-%02d %02d:%02d:%02d  %s  code=%lu\r\n",
-        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,event,code);
-    if(len<=0 || len>=(int)sizeof line) return;
-    Handle guard(CreateMutex(nullptr,FALSE,NAME("Log")));
-    if(!guard || !locked(guard,300)) return;
-    WIN32_FILE_ATTRIBUTE_DATA info={};
-    bool ok=true;
-    if(GetFileAttributesEx(file,GetFileExInfoStandard,&info) &&
-       (info.nFileSizeHigh || info.nFileSizeLow>1048576u-(DWORD)len))
-        ok=MoveFileEx(file,backup,MOVEFILE_REPLACE_EXISTING)!=0;
-    if(ok){
-        Handle f(CreateFile(file,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,
-                            nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
-        DWORD written=0;
-        ok=f.h!=INVALID_HANDLE_VALUE && WriteFile(f,line,len,&written,nullptr) && written==(DWORD)len;
+struct MutexGuard {
+    Handle mutex;
+    bool held;
+    MutexGuard(const wchar_t *name,DWORD ms):mutex(CreateMutex(nullptr,FALSE,name)),
+        held(mutex && locked(mutex,ms)){}
+    void release(){if(held){ReleaseMutex(mutex);held=false;}}
+    ~MutexGuard(){release();}
+};
+
+// The hook thread never calls this function. Bound growth even when a reader
+// prevents renaming the file, and try rotation again on the next entry.
+static bool appendLog(const char *event,DWORD code){
+    static wchar_t file[pathCap],backup[pathCap];
+    wchar_t *base=file+8;
+    DWORD n=GetEnvironmentVariable(L"LOCALAPPDATA",base,pathCap-8);
+    if(!n || n>=pathCap-50) return false;
+    if(base[0]==L'\\' && base[1]==L'\\' && base[2]!=L'?'){
+        memcpy(file,L"\\\\?\\UNC\\",8*sizeof(wchar_t));
+        memmove(base,base+2,(n-1)*sizeof(wchar_t));
+        base=file;
+    }else if(n>=3 && base[1]==L':' && base[2]==L'\\'){
+        base-=4;
+        memcpy(base,L"\\\\?\\",4*sizeof(wchar_t));
     }
-    ReleaseMutex(guard);
-    if(!ok) OutputDebugString(L"CapSwitch: cannot append or rotate log");
+    wcscat(base,L"\\CapSwitch2");
+    if(!CreateDirectory(base,nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return false;
+    wcscat(base,L"\\events.log");
+    wcscpy(backup,base);
+    wcscat(backup,L".1");
+    MutexGuard lock(NAME("Log"),300);
+    if(!lock.held) return false;
+    SYSTEMTIME t; GetSystemTime(&t);
+    char line[256];
+    int len=snprintf(line,sizeof line,
+        "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ [session=%lu pid=%lu %s] %s code=%lu\r\n",
+        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds,
+        sessionId,GetCurrentProcessId(),role,event,code);
+    if(len<=0 || len>=(int)sizeof line) return false;
+    WIN32_FILE_ATTRIBUTE_DATA info={};
+    if(GetFileAttributesEx(base,GetFileExInfoStandard,&info) &&
+       (info.nFileSizeHigh || info.nFileSizeLow>1048576u-(DWORD)len)){
+        if(!MoveFileEx(base,backup,MOVEFILE_REPLACE_EXISTING)){
+            OutputDebugString(L"CapSwitch2: log rotation deferred");
+            if(info.nFileSizeHigh || info.nFileSizeLow>2097152u-(DWORD)len) return false;
+        }
+    }
+    Handle f(CreateFile(base,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                        nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+    DWORD written=0;
+    return f.h!=INVALID_HANDLE_VALUE && WriteFile(f,line,len,&written,nullptr) && written==(DWORD)len;
+}
+static void logEvent(const char *event,DWORD code){
+    if(!appendLog(event,code)) OutputDebugString(L"CapSwitch2: log write failed");
 }
 
 enum Action { Pass, Block, Language, Toggle };
@@ -76,33 +110,38 @@ struct State {
         return !both && left && right ? Toggle:Pass;
     }
 };
+// Only the hook thread touches keys and hook. Other threads use messages.
 static State keys;
 static HHOOK hook;
-static DWORD queueError;
-static const UINT actionMsg=WM_APP+10;
+static DWORD workerId;
+static const UINT actionMsg=WM_APP+10, checkMsg=WM_APP+11, ackMsg=WM_APP+12,
+                  errorMsg=WM_APP+13, resetMsg=WM_APP+14;
+static volatile LONG queueError;
+static bool sendWorker(UINT message,WPARAM wp,LPARAM lp){
+    if(PostThreadMessage(workerId,message,wp,lp)) return true;
+    InterlockedExchange(&queueError,(LONG)GetLastError());
+    return false;
+}
 static bool requestLanguage(HWND window){
     if(!window){SetLastError(ERROR_INVALID_WINDOW_HANDLE);return false;}
     return PostMessage(window,WM_INPUTLANGCHANGEREQUEST,INPUTLANGCHANGE_FORWARD,(LPARAM)HKL_NEXT)!=0;
 }
 
+static Action classify(State &state,const KBDLLHOOKSTRUCT &k){
+    if(k.flags & LLKHF_INJECTED) return Pass;
+    return state.key(k.vkCode,!(k.flags & LLKHF_UP),k.time);
+}
 static LRESULT CALLBACK keyboard(int code,WPARAM msg,LPARAM data){
+#ifndef CAPS_TEST
     if(code==HC_ACTION){
-        const auto &k=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-        if(!(k.flags & LLKHF_INJECTED)){
-            bool down=!(k.flags & LLKHF_UP);
-            if(down && (k.vkCode==VK_LSHIFT || k.vkCode==VK_RSHIFT)){
-                keys.left=(GetAsyncKeyState(VK_LSHIFT)&0x8000)!=0;
-                keys.right=(GetAsyncKeyState(VK_RSHIFT)&0x8000)!=0;
-            }
-            Action a=keys.key(k.vkCode,down,k.time);
-            if(a==Language || a==Toggle){
-                HWND target=a==Language?GetForegroundWindow():nullptr;
-                if(!PostThreadMessage(GetCurrentThreadId(),actionMsg,a,(LPARAM)target))
-                    queueError=GetLastError();
-            }
-            if(a==Language || a==Block) return 1;
+        Action a=classify(keys,*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data));
+        if(a==Language || a==Toggle){
+            HWND target=a==Language?GetForegroundWindow():nullptr;
+            sendWorker(actionMsg,a,(LPARAM)target);
         }
+        if(a==Language || a==Block) return 1;
     }
+#endif
     return CallNextHookEx(nullptr,code,msg,data);
 }
 
@@ -130,31 +169,95 @@ static void perform(WPARAM action,HWND target){
 }
 
 static bool renewHook(){
-    // Replace on the hook thread, without pumping messages between the two calls.
+    // Swap without pumping messages. Never reset a held Shift on a normal refresh.
     HHOOK next=SetWindowsHookEx(WH_KEYBOARD_LL,keyboard,GetModuleHandle(nullptr),0);
-    if(!next){logEvent("hook failed",GetLastError());return false;}
+    if(!next){sendWorker(errorMsg,1,GetLastError());return false;}
     HHOOK old=hook; hook=next;
     if(old && !UnhookWindowsHookEx(old)){
         DWORD err=GetLastError();
         if(err!=ERROR_INVALID_HOOK_HANDLE && err!=ERROR_INVALID_HANDLE){
-            logEvent("unhook failed",err);
+            sendWorker(errorMsg,2,err);
             return false;
         }
-        logEvent("missing hook replaced",err);
+        keys=State{};
+        sendWorker(errorMsg,3,err);
     }
     return true;
 }
+
+#ifdef CAPS_TEST
+// Fault controls are compiled out of the release binary.
+static bool fault(const wchar_t *marker){
+    return DeleteFile(marker)!=0;
+}
+#endif
+
+struct HookContext {
+    HANDLE done,started;
+};
+static DWORD WINAPI hookLoop(void *data){
+    auto &ctx=*static_cast<HookContext*>(data);
+    MSG m;
+    PeekMessage(&m,nullptr,0,0,PM_NOREMOVE);
+    DWORD rc=0;
+    if(!renewHook()) rc=5;
+    else if(!SetEvent(ctx.started)) rc=6;
+    ULONGLONG refresh=GetTickCount64()+refreshMs;
+    while(!rc){
+        DWORD w=MsgWaitForMultipleObjectsEx(1,&ctx.done,heartbeatMs,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(w==WAIT_OBJECT_0) break;
+        if(w==WAIT_FAILED){rc=6;break;}
+#ifdef CAPS_TEST
+        if(fault(L"stall-hook.once")) Sleep(INFINITE);
+        if(fault(L"remove-hook.once") && !UnhookWindowsHookEx(hook)){rc=5;break;}
+#endif
+        bool reset=false,pulse=false,probe=false;
+        for(int i=0;i<64 && PeekMessage(&m,nullptr,0,0,PM_REMOVE);++i){
+            if(m.message==WM_QUIT){rc=6;break;}
+            if(m.hwnd){DispatchMessage(&m);continue;}
+            if(m.message==resetMsg) reset=true;
+            if(m.message==checkMsg){pulse=true;probe|=m.wParam!=0;}
+        }
+        if(rc) break;
+        if(reset) keys=State{};
+        if(reset || probe || GetTickCount64()>=refresh){
+            if(!renewHook()){rc=5;break;}
+            refresh=GetTickCount64()+refreshMs;
+        }
+        if(pulse && !sendWorker(ackMsg,probe,0)) rc=6;
+    }
+    if(hook && !UnhookWindowsHookEx(hook)) sendWorker(errorMsg,2,GetLastError());
+    return rc;
+}
+
 static bool resumed;
+static void CALLBACK desktopChanged(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD){
+    // Out-of-context notifications run on the registering message-loop thread.
+    resumed=true;
+}
 static LRESULT CALLBACK sessionProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_WTSSESSION_CHANGE || (msg==WM_POWERBROADCAST &&
-       (wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND))){
-        keys=State{};
-        resumed=true;
-    }
+       (wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND))) resumed=true;
     return DefWindowProc(w,msg,wp,lp);
 }
 
+struct SessionWindow {
+    HWND window=nullptr;
+    HWINEVENTHOOK desktop=nullptr;
+    bool registered=false;
+    ~SessionWindow(){
+        if(desktop && !UnhookWinEvent(desktop)) logEvent("desktop cleanup failed",GetLastError());
+        if(registered && !WTSUnRegisterSessionNotification(window)) logEvent("session cleanup failed",GetLastError());
+        if(window && !DestroyWindow(window)) logEvent("window cleanup failed",GetLastError());
+    }
+};
+
+static void reportHook(WPARAM type,DWORD error){
+    logEvent(type==1?"hook failed":type==2?"unhook failed":"missing hook replaced",error);
+}
+
 static int worker(){
+    role="Worker";
     Handle stop(OpenEvent(SYNCHRONIZE,FALSE,NAME("Stop")));
     Handle beat(OpenEvent(EVENT_MODIFY_STATE,FALSE,NAME("Beat")));
     Handle ping(OpenEvent(SYNCHRONIZE,FALSE,NAME("Ping")));
@@ -165,43 +268,66 @@ static int worker(){
     WNDCLASS wc={}; wc.lpfnWndProc=sessionProc; wc.hInstance=GetModuleHandle(nullptr);
     wc.lpszClassName=L"CapSwitch2.Session";
     if(!RegisterClass(&wc)) return 6;
-    HWND window=CreateWindow(wc.lpszClassName,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,wc.hInstance,nullptr);
-    if(!window) return 6;
-    bool registered=WTSRegisterSessionNotification(window,NOTIFY_FOR_THIS_SESSION)!=0;
-    if(!registered) logEvent("session notifications unavailable",GetLastError());
-    if(!renewHook()) return 5;
-    logEvent("keyboard ready",0);
-    ULONGLONG refresh=GetTickCount64()+refreshMs, pulse=0;
-    HANDLE waits[]={stop,ping};
-    int rc=0;
-    for(;;){
+    SessionWindow session;
+    session.window=CreateWindow(wc.lpszClassName,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,wc.hInstance,nullptr);
+    if(!session.window) return 6;
+    session.registered=WTSRegisterSessionNotification(session.window,NOTIFY_FOR_THIS_SESSION)!=0;
+    if(!session.registered) logEvent("session notifications unavailable",GetLastError());
+    session.desktop=SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH,EVENT_SYSTEM_DESKTOPSWITCH,
+                                    nullptr,desktopChanged,0,0,WINEVENT_OUTOFCONTEXT);
+    if(!session.desktop) logEvent("desktop notifications unavailable",GetLastError());
+    workerId=GetCurrentThreadId();
+    MSG m;
+    PeekMessage(&m,nullptr,0,0,PM_NOREMOVE);
+    Handle done(CreateEvent(nullptr,TRUE,FALSE,nullptr)),started(CreateEvent(nullptr,TRUE,FALSE,nullptr));
+    if(!done || !started) return 8;
+    HookContext ctx={done,started};
+    DWORD hookId=0;
+    Handle thread(CreateThread(nullptr,0,hookLoop,&ctx,0,&hookId));
+    if(!thread) return 6;
+    HANDLE init[]={thread,started};
+    DWORD startup=WaitForMultipleObjects(2,init,FALSE,timeoutMs);
+    int rc=startup==WAIT_OBJECT_0+1?0:5;
+    if(!rc) logEvent("keyboard ready",0);
+    ULONGLONG pulse=0;
+    HANDLE waits[]={stop,thread,ping};
+    while(!rc){
         ULONGLONG now=GetTickCount64();
         DWORD wait=resumed || now>=pulse ? 0 : (DWORD)(pulse-now);
-        DWORD w=MsgWaitForMultipleObjectsEx(2,waits,wait,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        DWORD w=MsgWaitForMultipleObjectsEx(3,waits,wait,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if(w==WAIT_OBJECT_0) break;
-        if(w==WAIT_FAILED){rc=6;break;}
-        MSG m;
+        if(w==WAIT_OBJECT_0+1 || w==WAIT_FAILED){rc=6;break;}
+#ifdef CAPS_TEST
+        if(fault(L"stall-worker.once")) Sleep(INFINITE);
+#endif
         for(int i=0;i<64 && PeekMessage(&m,nullptr,0,0,PM_REMOVE);++i){
+            if(m.message==WM_QUIT){rc=6;break;}
             if(!m.hwnd && m.message==actionMsg) perform(m.wParam,(HWND)m.lParam);
-            else DispatchMessage(&m);
+            else if(!m.hwnd && m.message==errorMsg) reportHook(m.wParam,(DWORD)m.lParam);
+            else if(!m.hwnd && m.message==ackMsg){
+                // Only a completed round trip is a heartbeat.
+                if(!SetEvent(beat) || (m.wParam && !SetEvent(pong))){rc=6;break;}
+            }else DispatchMessage(&m);
         }
-        if(queueError){logEvent("queue failed",queueError);queueError=0;}
-        now=GetTickCount64();
-        bool check=w==WAIT_OBJECT_0+1;
-        if(resumed || check || now>=refresh){
-            if(!renewHook()){rc=5;break;}
+        LONG err=InterlockedExchange(&queueError,0);
+        if(err) logEvent("queue failed",(DWORD)err);
+        if(resumed){
             resumed=false;
-            refresh=now+refreshMs;
+            if(!PostThreadMessage(hookId,resetMsg,0,0)){rc=6;break;}
         }
-        if(check && !SetEvent(pong)){rc=6;break;}
-        if(now>=pulse){
-            if(!SetEvent(beat)){rc=6;break;}
+        now=GetTickCount64();
+        bool check=w==WAIT_OBJECT_0+2;
+        if(check || now>=pulse){
+            if(!PostThreadMessage(hookId,checkMsg,check,0)){rc=6;break;}
             pulse=now+heartbeatMs;
         }
     }
-    if(!UnhookWindowsHookEx(hook)) logEvent("unhook failed",GetLastError());
-    if(registered && !WTSUnRegisterSessionNotification(window)) logEvent("session cleanup failed",GetLastError());
-    DestroyWindow(window);
+    // Never let the hook thread outlive its stack-owned context.
+    if(!SetEvent(done) || WaitForSingleObject(thread,1500)!=WAIT_OBJECT_0) ExitProcess(16);
+    DWORD result=0;
+    if(!GetExitCodeThread(thread,&result)) rc=6;
+    else if(result) rc=(int)result;
+    while(PeekMessage(&m,nullptr,errorMsg,errorMsg,PM_REMOVE)) reportHook(m.wParam,(DWORD)m.lParam);
     return rc;
 }
 
@@ -245,6 +371,10 @@ static DWORD runWorker(HANDLE stop,HANDLE beat){
 }
 
 static int supervise(){
+    role="Supervisor";
+    // Serialize Stop publication/reset with /stop, including orphan cleanup.
+    MutexGuard gate(NAME("StartupGate"),8000);
+    if(!gate.held) return 9;
     Handle lock(CreateMutex(nullptr,FALSE,NAME("Supervisor")));
     if(!lock) return 7;
     if(GetLastError()==ERROR_ALREADY_EXISTS) return 0;
@@ -260,10 +390,15 @@ static int supervise(){
         if(i==40 || !SetEvent(stop)) return 4;
         Sleep(50);
     }
+#ifdef CAPS_TEST
+    if(fault(L"slow-start.once")) Sleep(350);
+#endif
     if(!ResetEvent(stop)) return 8;
+    gate.release();
     logEvent("started",0);
     DWORD delay=1000;
     for(;;){
+        if(WaitForSingleObject(stop,0)==WAIT_OBJECT_0) break;
         ULONGLONG start=GetTickCount64();
         DWORD rc=runWorker(stop,beat);
         if(WaitForSingleObject(stop,0)==WAIT_OBJECT_0) break;
@@ -296,6 +431,8 @@ static int status(){
 }
 
 static int stopApp(){
+    MutexGuard gate(NAME("StartupGate"),8000);
+    if(!gate.held) return 9;
     {
         Handle stop(OpenEvent(EVENT_MODIFY_STATE,FALSE,NAME("Stop")));
         if(!stop) return GetLastError()==ERROR_FILE_NOT_FOUND?2:9;
@@ -312,12 +449,31 @@ static int stopApp(){
     return 9;
 }
 
-// Only manage a shortcut pointing to this exact executable.
+static bool sameFile(const wchar_t *a,const wchar_t *b){
+    const DWORD share=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+    Handle x(CreateFile(a,0,share,nullptr,OPEN_EXISTING,0,nullptr));
+    Handle y(CreateFile(b,0,share,nullptr,OPEN_EXISTING,0,nullptr));
+    BY_HANDLE_FILE_INFORMATION i={},j={};
+    return GetFileInformationByHandle(x,&i) && GetFileInformationByHandle(y,&j) &&
+        i.dwVolumeSerialNumber==j.dwVolumeSerialNumber && i.nFileIndexHigh==j.nFileIndexHigh &&
+        i.nFileIndexLow==j.nFileIndexLow;
+}
+
+// Never overwrite an unrelated shortcut. Validate what the Shell actually saved.
 static int shortcut(bool add){
-    wchar_t path[MAX_PATH],target[MAX_PATH]={};
-    if(FAILED(SHGetFolderPath(nullptr,CSIDL_STARTUP,nullptr,SHGFP_TYPE_CURRENT,path))
-        || wcslen(path)>MAX_PATH-24) return 17;
+    static wchar_t path[pathCap],target[pathCap];
+#ifdef CAPS_TEST
+    DWORD n=GetEnvironmentVariable(L"CAPS_TEST_DIR",path,pathCap);
+    if(!n || n>=pathCap-32) return 17;
+    wcscat(path,L"\\CapSwitchChecks.lnk");
+#else
+    PWSTR folder=nullptr;
+    HRESULT hr=SHGetKnownFolderPath(FOLDERID_Startup,0,nullptr,&folder);
+    if(FAILED(hr) || !folder || wcslen(folder)>=pathCap-32){CoTaskMemFree(folder);return 17;}
+    wcscpy(path,folder);
+    CoTaskMemFree(folder);
     wcscat(path,L"\\CapSwitch2.lnk");
+#endif
     IShellLinkW *link=nullptr;
     IPersistFile *file=nullptr;
     int result=17;
@@ -326,11 +482,13 @@ static int shortcut(bool add){
         if(SUCCEEDED(link->QueryInterface(IID_IPersistFile,(void**)&file))){
             if(GetFileAttributes(path)!=INVALID_FILE_ATTRIBUTES){
                 if(SUCCEEDED(file->Load(path,STGM_READ)) &&
-                   link->GetPath(target,MAX_PATH,nullptr,SLGP_RAWPATH)==S_OK &&
-                   !_wcsicmp(target,exe) && link->GetArguments(target,MAX_PATH)==S_OK && !*target)
+                   link->GetPath(target,pathCap,nullptr,SLGP_RAWPATH)==S_OK &&
+                   sameFile(target,exe) && link->GetArguments(target,pathCap)==S_OK && !*target)
                     result=add || DeleteFile(path)?0:17;
             }else if(GetLastError()==ERROR_FILE_NOT_FOUND){
-                if(!add || (SUCCEEDED(link->SetPath(exe)) && SUCCEEDED(file->Save(path,TRUE)))) result=0;
+                if(!add || (link->SetPath(exe)==S_OK &&
+                    link->GetPath(target,pathCap,nullptr,SLGP_RAWPATH)==S_OK &&
+                    sameFile(target,exe) && SUCCEEDED(file->Save(path,TRUE)))) result=0;
             }
             file->Release();
         }
@@ -351,6 +509,25 @@ static int test(){
            s.key(b,true)!=Pass || s.key(a,false)!=Pass || s.key(a,true)!=Toggle ||
            s.key(a,false)!=Pass || s.key(b,false)!=Pass) return 12;
     }
+    // Also cover the exact event filter used by the low-level callback.
+    KBDLLHOOKSTRUCT k={};
+    k.vkCode=VK_LSHIFT; k.time=100;
+    if(classify(s,k)!=Pass) return 12;
+    k.vkCode='A';
+    if(classify(s,k)!=Pass) return 12;
+    k.vkCode=VK_RSHIFT; k.time=30100; k.flags=LLKHF_INJECTED;
+    if(classify(s,k)!=Pass || s.right) return 12;
+    k.flags=0;
+    if(classify(s,k)!=Toggle || classify(s,k)!=Pass) return 12;
+    k.flags=LLKHF_UP;
+    if(classify(s,k)!=Pass || s.right) return 12;
+    s=State{};
+    k.vkCode=VK_CAPITAL; k.flags=LLKHF_INJECTED;
+    if(classify(s,k)!=Pass || s.caps) return 11;
+    k.flags=0; k.time=0xffffff00;
+    if(classify(s,k)!=Language) return 11;
+    k.time=50;
+    if(classify(s,k)!=Block) return 11;
     HWND w=CreateWindow(L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
     if(!w) return 13;
     MSG m;
@@ -365,7 +542,7 @@ static int test(){
         if(!ActivateKeyboardLayout(old,0) || GetKeyboardLayout(0)!=old ||
            !changed || (count>1 && changed==old)) rc=14;
     }
-    if(!DestroyWindow(w)) return 13;
+    if(!DestroyWindow(w) && !rc) return 13;
     return rc;
 }
 
@@ -380,7 +557,8 @@ static int command(const wchar_t *arg){
         if(rc!=0 && rc!=2) return rc;
         STARTUPINFO si={}; si.cb=sizeof si;
         PROCESS_INFORMATION pi={};
-        if(!CreateProcess(exe,nullptr,nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi)) return 15;
+        wchar_t cmd[]=L"CapSwitch2.exe";
+        if(!CreateProcess(exe,cmd,nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi)) return 15;
         Handle child(pi.hProcess),thread(pi.hThread);
         for(int i=0;i<50;++i){
             if(WaitForSingleObject(child,100)==WAIT_OBJECT_0) return 15;
@@ -395,19 +573,36 @@ static int command(const wchar_t *arg){
         CoUninitialize();
         return rc;
     }
+    if(!_wcsicmp(arg,L"/version")){
+        const char text[]="CapSwitch " CAPS_VERSION_STRING "\r\n";
+        HANDLE out=GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD written=0;
+        if(!out || out==INVALID_HANDLE_VALUE){
+            MessageBox(nullptr,L"CapSwitch " CAPS_VERSION_W,L"CapSwitch",MB_OK|MB_ICONINFORMATION);
+            return 0;
+        }
+        return WriteFile(out,text,sizeof(text)-1,&written,nullptr) && written==sizeof(text)-1?0:9;
+    }
     if(!_wcsicmp(arg,L"/help") || !_wcsicmp(arg,L"/?")){
         MessageBox(nullptr,L"No arguments: start CapSwitch\n/status   Check worker and renew hook\n"
             L"/stop   Stop both processes\n/restart   Restart CapSwitch\n/test   Run self-test\n"
-            L"/install   Add Startup shortcut\n/uninstall   Remove Startup shortcut",
-            L"CapSwitch 2.0.1",MB_OK|MB_ICONINFORMATION);
+            L"/install   Add Startup shortcut\n/uninstall   Remove Startup shortcut\n/version   Show version",
+            L"CapSwitch " CAPS_VERSION_W,MB_OK|MB_ICONINFORMATION);
         return 0;
     }
     return 10;
 }
 int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR,int){
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
-    DWORD n=GetModuleFileName(nullptr,exe,MAX_PATH);
-    if(!n || n>=MAX_PATH) return 10;
+#ifdef CAPS_TEST
+    // Fault markers must only be consumed in the test runner's private directory.
+    static wchar_t box[pathCap],cwd[pathCap];
+    DWORD len=GetEnvironmentVariable(L"CAPS_TEST_DIR",box,pathCap);
+    if(!len || len>=pathCap || !GetCurrentDirectory(pathCap,cwd) || _wcsicmp(box,cwd)) return 10;
+#endif
+    ProcessIdToSessionId(GetCurrentProcessId(),&sessionId);
+    DWORD n=GetModuleFileName(nullptr,exe,pathCap);
+    if(!n || n>=pathCap) return 10;
     int argc=0;
     LPWSTR *argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     if(!argv) return 10;

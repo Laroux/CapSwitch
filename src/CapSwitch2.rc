@@ -1,0 +1,26 @@
+#include "version.h"
+1 24 "src/CapSwitch2.manifest"
+1 VERSIONINFO
+FILEVERSION CAPS_VERSION(CAPS_NUM)
+PRODUCTVERSION CAPS_VERSION(CAPS_NUM)
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", "Laroux"
+   VALUE "FileDescription", "CapSwitch keyboard layout switcher"
+   VALUE "FileVersion", CAPS_VERSION_STRING
+   VALUE "OriginalFilename", "CapSwitch2-x86.exe"
+   VALUE "ProductName", "CapSwitch"
+   VALUE "ProductVersion", CAPS_VERSION_STRING
+   VALUE "LegalCopyright", "Copyright (c) 2026 Laroux"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
