@@ -2,6 +2,8 @@
 
 [Русский](README.md) · **English**
 
+**[Download the latest version for Windows](https://github.com/Laroux/CapSwitch/releases/latest/download/CapSwitch2-x86.exe)** · `CapSwitch2-x86.exe`
+
 Switch keyboard layouts in Windows with one key. Press both Shift keys to toggle Caps Lock. CapSwitch runs in the background without a window or tray icon.
 
 | Keys | Action |

@@ -2,6 +2,8 @@
 
 **Русский** · [English](README.en.md)
 
+**[Скачать последнюю версию для Windows](https://github.com/Laroux/CapSwitch/releases/latest/download/CapSwitch2-x86.exe)** · `CapSwitch2-x86.exe`
+
 CapSwitch переключает раскладку клавиатуры в Windows одной клавишей. Для смены регистра нажмите оба Shift. Программа работает в фоне без окна и значка в области уведомлений.
 
 | Клавиши | Действие |
