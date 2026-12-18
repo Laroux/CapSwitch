@@ -14,6 +14,13 @@ Switch keyboard layouts in Windows with one key. Press both Shift keys to toggle
 
 For example, tap Caps Lock to switch from Russian to English. To type an acronym, hold either Shift, press the other, then release both. Repeat the chord to turn Caps Lock off.
 
+## Why Windows only?
+
+CapSwitch is available only for Windows because macOS and Linux already offer built-in options for switching layouts and typing in uppercase.
+
+- **macOS.** In [Input Sources settings](https://support.apple.com/en-gb/guide/mac-help/mchl84525d76/mac), you can set `Caps Lock` to switch between a Latin and a non-Latin layout, such as English and Russian. To enable uppercase typing, hold `Caps Lock` until the indicator appears.
+- **Linux.** On systems using [XKB](https://manpages.debian.org/bookworm/xkb-data/xkeyboard-config.7.en.html), `grp:caps_toggle` switches layouts with `Caps Lock`, and `shift:both_capslock` lets you enable Caps Lock by pressing both Shift keys together. How you set these options depends on your desktop environment.
+
 ## Build
 
 The repository contains the [C++ source](src/CapSwitch2.cpp). To build on Windows, add the folder containing [Zig 0.13.0](https://ziglang.org/download/#release-0.13.0) to `PATH`. Open PowerShell in the repository root and run
