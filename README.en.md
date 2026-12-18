@@ -1,4 +1,4 @@
-# CapSwitch 2.0.1
+# CapSwitch
 
 [Русский](README.md) · **English**
 
@@ -37,9 +37,15 @@ The output is `build\CapSwitch2-x86.exe`. Running the utility does not require Z
 2. Replace the file in its permanent folder and double-click it. If the path or file name changed, update the shortcut in `shell:startup`.
 3. Use one shortcut for automatic startup. Run `/install` to create it for the current user. Skip this step if a shortcut already exists.
 
-One process handles the keyboard and the other supervises it. The worker sends a heartbeat every 2 seconds. If it exits or misses 12 seconds of heartbeats, the supervisor restarts it with a delay of 1 to 30 seconds. If the supervisor exits, Windows closes the worker too. In that case, start the EXE again.
+The worker has a dedicated keyboard hook thread. Its other thread handles layout changes, system notifications and logging. The supervisor receives a heartbeat every 2 seconds only after both threads respond. If it exits or misses 12 seconds of heartbeats, the supervisor restarts it with a delay of 1 to 30 seconds. If the supervisor exits, Windows closes the worker too. In that case, start the EXE again.
 
 Windows can remove a keyboard hook silently. CapSwitch renews it about once a minute, on a status check and on session change or resume notifications. It does not simulate typing for health checks. If a Caps Lock release is missed, a gap of more than 2 seconds between key-down events counts as a new press.
+
+## Tests
+
+Run `./test.ps1` from the repository root in PowerShell 7 with Zig 0.13.0 on `PATH`. The script builds the release EXE, checks its version and runs `/test`. A separate test build passes keystrokes through and uses isolated synchronization objects, log files and a test shortcut. Tests cover locked logs, hook recovery, concurrent startup and shutdown, process failures and stalls in either thread. [GitHub Actions](.github/workflows/windows.yml) runs the suite on Windows.
+
+[version.h](src/version.h) defines the version used by both the executable metadata and commands.
 
 ## Commands
 
@@ -58,6 +64,7 @@ $p.ExitCode
 | `/restart` | Restart the utility or start it if stopped. |
 | `/install`, `/uninstall` | Add or remove a Startup shortcut for this EXE. Neither command removes program files. |
 | `/test` | Test key handling and layout switching in a test window. |
+| `/version` | Print the version to standard output or display it in a dialog when no output handle is available. |
 | `/help`, `/?` | Show help. |
 
 To remove CapSwitch, run `/stop` and `/uninstall`, then delete any manual shortcuts and the EXE. Avoid running two versions together.
@@ -78,10 +85,14 @@ To remove CapSwitch, run `/stop` and `/uninstall`, then delete any manual shortc
 
 ## Logging and privacy
 
-`%LOCALAPPDATA%\CapSwitch2\events.log` records operational events and error codes. Depending on the event, `code` can be a Windows system error. At 1 MiB the file rolls over to `events.log.1`, replacing the previous archive. A log inherited from 2.0.0 may be larger. CapSwitch does not record keystrokes or typed text and sends no data over the network.
+`%LOCALAPPDATA%\CapSwitch2\events.log` records operational events and error codes. Depending on the event, `code` can be a Windows system error. At 1 MiB the file rolls over to `events.log.1`, replacing the previous archive. If a reader prevents renaming, logging continues up to 2 MiB. Each new entry retries rotation. Entries include UTC time with milliseconds, session ID, PID and process role. CapSwitch does not record keystrokes or typed text and sends no data over the network.
 
 ## Compatibility and limitations
 
 The x86 build targets Intel and AMD processors with SSE2 on 32-bit and 64-bit Windows. Testing on Intel with Windows 11 x64 included a layout change in a separate 64-bit test window. AMD hardware and 32-bit Windows remain untested.
 
 Install at least two layouts to switch languages. Applications can decline layout requests. Elevated windows may restrict input handling. The self-test does not verify physical key presses in your applications.
+
+Windows 10 version 1607 or later with the Universal CRT is recommended. Long executable paths also depend on Windows settings, the shell and the launching program. Use a shorter path if the shell returns shortcut error 17.
+
+Both Shift keys work without a time limit, even with other keys in between. CapSwitch passes events marked `LLKHF_INJECTED` through unchanged. This may affect on-screen keyboards, macros and remote control software. If a window rejects a layout request, the physical Caps Lock key still does not toggle uppercase mode.
